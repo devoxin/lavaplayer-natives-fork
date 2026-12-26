@@ -1,0 +1,665 @@
+name: Build Natives
+
+# Builds the connector for every target, smoke tests it on real hardware/containers and uploads the
+# "natives-resources" artifact, laid out like natives-publish/src/main/resources/natives.
+# Run it by hand with "commit" set to also commit the tested natives to the branch (JitPack publishes them from there).
+on:
+    push:
+        branches: ["**"]
+        paths:
+            - "natives/**"
+            - ".github/workflows/build-natives.yml"
+    pull_request:
+        paths:
+            - "natives/**"
+            - ".github/workflows/build-natives.yml"
+    workflow_dispatch:
+        inputs:
+            skip-cache:
+                description: "Skip all caches and force a full rebuild"
+                type: boolean
+                default: false
+            commit:
+                description: "Commit the tested natives to natives-publish on this branch"
+                type: boolean
+                default: false
+
+jobs:
+    # -------------------------------------------------------------------------
+    # Download the dependency sources once (Gradle 5 cannot run on every runner, e.g. Apple Silicon)
+    # and compile the smoke test, which every test job only needs a JRE for
+    # -------------------------------------------------------------------------
+    sources:
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Setup Java
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Cache sources
+              id: cache
+              uses: actions/cache@v6
+              with:
+                  path: natives-sources.tar
+                  key: natives-sources-v1-${{ hashFiles('natives/versions.properties', 'natives/build.gradle') }}
+
+            - name: Download sources
+              if: steps.cache.outputs.cache-hit != 'true'
+              run: |
+                  ./gradlew :natives:load --no-daemon
+                  # Only the downloaded files, our own CMake files come from the checkout
+                  tar -cf natives-sources.tar --exclude=natives/fdk-aac/CMakeLists.txt \
+                      natives/opus/opus natives/mp3/mpg123 natives/vorbis/libogg natives/vorbis/libvorbis \
+                      natives/samplerate/src natives/fdk-aac
+
+            - name: Upload sources
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-sources
+                  path: natives-sources.tar
+                  if-no-files-found: error
+
+            - name: Compile smoke test
+              run: |
+                  mkdir -p smoke-test
+                  javac --release 8 -d smoke-test $(find natives/smoke-test/src -name '*.java')
+
+            - name: Upload smoke test
+              uses: actions/upload-artifact@v7
+              with:
+                  name: smoke-test
+                  path: smoke-test/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # Linux glibc, cross-compiled on ubuntu-latest.
+    # linux-arm is the 32 bit hard-float (armhf) build, which is what 32 bit ARM JVMs (os.arch=arm) load.
+    # -------------------------------------------------------------------------
+    build-linux:
+        needs: sources
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - target: linux-x86-64
+                      apt_packages: ""
+                      toolchain: ""
+
+                    - target: linux-x86
+                      apt_packages: gcc-i686-linux-gnu g++-i686-linux-gnu binutils-i686-linux-gnu
+                      toolchain: cmake/toolchain-linux-x86.cmake
+
+                    - target: linux-arm
+                      apt_packages: gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf
+                      toolchain: cmake/toolchain-linux-armhf.cmake
+
+                    - target: linux-aarch64
+                      apt_packages: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu binutils-aarch64-linux-gnu
+                      toolchain: cmake/toolchain-linux-aarch64.cmake
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Cache dist output
+              if: inputs.skip-cache != true
+              id: dist-cache
+              uses: actions/cache@v6
+              with:
+                  path: natives/dist/${{ matrix.target }}
+                  key: natives-dist-v1-${{ matrix.target }}-${{ hashFiles('natives/**', '.github/workflows/build-natives.yml') }}
+
+            - name: Download sources
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-sources
+
+            - name: Install cross-compiler
+              if: steps.dist-cache.outputs.cache-hit != 'true' && matrix.apt_packages != ''
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y ${{ matrix.apt_packages }}
+
+            - name: Setup Java
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Build connector
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              run: |
+                  tar -xf natives-sources.tar
+                  TARGET="${{ matrix.target }}"
+                  export DIST_DIR="$GITHUB_WORKSPACE/natives/dist/${TARGET}"
+                  BUILD_DIR="$GITHUB_WORKSPACE/natives/build/${TARGET}"
+                  mkdir -p "$DIST_DIR" "$BUILD_DIR"
+
+                  TOOLCHAIN_ARGS=""
+                  if [ -n "${{ matrix.toolchain }}" ]; then
+                      TOOLCHAIN_ARGS="-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/natives/${{ matrix.toolchain }}"
+                  fi
+
+                  cd "$BUILD_DIR"
+                  cmake "$GITHUB_WORKSPACE/natives" -DCMAKE_BUILD_TYPE=Release $TOOLCHAIN_ARGS
+                  cmake --build . -j"$(nproc)"
+
+            - name: Check required glibc version
+              env:
+                  # Keep the natives loadable on older distros (CentOS 7 / Ubuntu 14.04 era)
+                  MAX_GLIBC: GLIBC_2.17
+              run: |
+                  LIB=natives/dist/${{ matrix.target }}/libconnector.so
+                  REQUIRED=$(objdump -T "$LIB" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -1)
+                  echo "${{ matrix.target }} requires ${REQUIRED:-no versioned glibc symbols}" | tee -a "$GITHUB_STEP_SUMMARY"
+                  if [ "$(printf '%s\n%s\n' "$REQUIRED" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_GLIBC" ]; then
+                      echo "::error::${{ matrix.target }} requires $REQUIRED, newer than $MAX_GLIBC. Symbols:"
+                      objdump -T "$LIB" | grep -E "\(?$REQUIRED\)?" || true
+                      exit 1
+                  fi
+
+            - name: Upload artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-${{ matrix.target }}
+                  path: natives/dist/${{ matrix.target }}/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # Linux musl
+    # -------------------------------------------------------------------------
+    build-linux-musl:
+        needs: sources
+        runs-on: ubuntu-latest
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - target: linux-musl-x86-64
+                      toolchain: cmake/toolchain-linux-musl-x86-64.cmake
+
+                    - target: linux-musl-aarch64
+                      toolchain: cmake/toolchain-linux-musl-aarch64.cmake
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Cache dist output
+              if: inputs.skip-cache != true
+              id: dist-cache
+              uses: actions/cache@v6
+              with:
+                  path: natives/dist/${{ matrix.target }}
+                  key: natives-dist-v1-${{ matrix.target }}-${{ hashFiles('natives/**', '.github/workflows/build-natives.yml') }}
+
+            - name: Download sources
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-sources
+
+            - name: Install musl tools (x86-64 only)
+              if: steps.dist-cache.outputs.cache-hit != 'true' && matrix.target == 'linux-musl-x86-64'
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y musl-tools
+
+            - name: Install Zig for musl-aarch64 cross-compilation
+              if: steps.dist-cache.outputs.cache-hit != 'true' && matrix.target == 'linux-musl-aarch64'
+              run: |
+                  ZIG_VER="0.13.0"
+                  curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" \
+                      -o /tmp/zig.tar.xz
+                  echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  /tmp/zig.tar.xz" | sha256sum -c -
+                  sudo tar xf /tmp/zig.tar.xz -C /opt
+                  sudo ln -sf "/opt/zig-linux-x86_64-${ZIG_VER}/zig" /usr/local/bin/zig
+                  # Create wrapper scripts so CMake can use zig as a GCC-compatible cross-compiler
+                  printf '#!/bin/sh\nexec zig cc -target aarch64-linux-musl "$@"\n' \
+                      | sudo tee /usr/local/bin/aarch64-linux-musl-gcc > /dev/null
+                  printf '#!/bin/sh\nexec zig c++ -target aarch64-linux-musl "$@"\n' \
+                      | sudo tee /usr/local/bin/aarch64-linux-musl-g++ > /dev/null
+                  printf '#!/bin/sh\nexec zig ar "$@"\n' \
+                      | sudo tee /usr/local/bin/aarch64-linux-musl-ar > /dev/null
+                  printf '#!/bin/sh\nexec zig ranlib "$@"\n' \
+                      | sudo tee /usr/local/bin/aarch64-linux-musl-ranlib > /dev/null
+                  printf '#!/bin/sh\nexec strip "$@"\n' \
+                      | sudo tee /usr/local/bin/aarch64-linux-musl-strip > /dev/null
+                  sudo chmod +x \
+                      /usr/local/bin/aarch64-linux-musl-gcc \
+                      /usr/local/bin/aarch64-linux-musl-g++ \
+                      /usr/local/bin/aarch64-linux-musl-ar \
+                      /usr/local/bin/aarch64-linux-musl-ranlib \
+                      /usr/local/bin/aarch64-linux-musl-strip
+                  # MUSL_CROSS_PATH=/usr/local makes the cmake toolchain resolve to /usr/local/bin/aarch64-linux-musl-gcc
+                  echo "MUSL_CROSS_PATH=/usr/local" >> "$GITHUB_ENV"
+
+            - name: Setup Java
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Build connector
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              run: |
+                  tar -xf natives-sources.tar
+                  TARGET="${{ matrix.target }}"
+                  export DIST_DIR="$GITHUB_WORKSPACE/natives/dist/${TARGET}"
+                  BUILD_DIR="$GITHUB_WORKSPACE/natives/build/${TARGET}"
+                  mkdir -p "$DIST_DIR" "$BUILD_DIR"
+                  cd "$BUILD_DIR"
+                  cmake "$GITHUB_WORKSPACE/natives" \
+                      -DCMAKE_BUILD_TYPE=Release \
+                      -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/natives/${{ matrix.toolchain }}"
+                  cmake --build . -j"$(nproc)"
+
+            - name: Upload artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-${{ matrix.target }}
+                  path: natives/dist/${{ matrix.target }}/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # macOS: build Intel and Apple Silicon, merged into one universal binary (natives/darwin) below.
+    # Both run on the Intel runner, arm64 is cross-compiled: macOS arm64 runners are often short on capacity.
+    # -------------------------------------------------------------------------
+    build-darwin:
+        needs: sources
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - target: darwin-x86-64
+                      deployment_target: "10.15"
+                      toolchain: ""
+                      arch: x86_64
+                    - target: darwin-aarch64
+                      deployment_target: "11.0"
+                      toolchain: cmake/toolchain-darwin-aarch64.cmake
+                      arch: arm64
+        runs-on: macos-26-intel
+        env:
+            # Without this the dylib (and the static deps) require the runner's macOS version
+            MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Cache dist output
+              if: inputs.skip-cache != true
+              id: dist-cache
+              uses: actions/cache@v6
+              with:
+                  path: natives/dist/${{ matrix.target }}
+                  key: natives-dist-v1-${{ matrix.target }}-${{ hashFiles('natives/**', '.github/workflows/build-natives.yml') }}
+
+            - name: Download sources
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-sources
+
+            - name: Setup Java
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Build connector
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              run: |
+                  tar -xf natives-sources.tar
+                  TARGET="${{ matrix.target }}"
+                  export DIST_DIR="$GITHUB_WORKSPACE/natives/dist/${TARGET}"
+                  BUILD_DIR="$GITHUB_WORKSPACE/natives/build/${TARGET}"
+                  mkdir -p "$DIST_DIR" "$BUILD_DIR"
+
+                  TOOLCHAIN_ARGS=""
+                  if [ -n "${{ matrix.toolchain }}" ]; then
+                      TOOLCHAIN_ARGS="-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/natives/${{ matrix.toolchain }}"
+                  fi
+
+                  cd "$BUILD_DIR"
+                  cmake "$GITHUB_WORKSPACE/natives" -DCMAKE_BUILD_TYPE=Release $TOOLCHAIN_ARGS
+                  cmake --build . -j"$(sysctl -n hw.logicalcpu)"
+
+            - name: Check architecture
+              run: |
+                  ARCHS=$(lipo -archs natives/dist/${{ matrix.target }}/libconnector.dylib)
+                  echo "${{ matrix.target }} architectures: $ARCHS" | tee -a "$GITHUB_STEP_SUMMARY"
+                  if [ "$ARCHS" != "${{ matrix.arch }}" ]; then
+                      echo "::error::expected ${{ matrix.arch }}, got $ARCHS"
+                      exit 1
+                  fi
+
+            - name: Upload artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: build-${{ matrix.target }}
+                  path: natives/dist/${{ matrix.target }}/
+                  if-no-files-found: error
+
+    # On the Intel runner: lipo works the same there and macOS arm64 runners are often short on capacity
+    merge-darwin:
+        needs: [build-darwin]
+        runs-on: macos-26-intel
+        steps:
+            - name: Download darwin-x86-64
+              uses: actions/download-artifact@v8
+              with:
+                  name: build-darwin-x86-64
+                  path: /tmp/darwin-x86-64
+
+            - name: Download darwin-aarch64
+              uses: actions/download-artifact@v8
+              with:
+                  name: build-darwin-aarch64
+                  path: /tmp/darwin-aarch64
+
+            - name: Create universal binary with lipo
+              run: |
+                  mkdir -p /tmp/darwin
+                  lipo -create \
+                      /tmp/darwin-x86-64/libconnector.dylib \
+                      /tmp/darwin-aarch64/libconnector.dylib \
+                      -output /tmp/darwin/libconnector.dylib
+                  lipo -info /tmp/darwin/libconnector.dylib
+
+            - name: Upload universal artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-darwin
+                  path: /tmp/darwin/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # Windows x86-64, built with MSYS2's gcc. Everything is linked statically into connector.dll;
+    # libmpg123-0.dll is no longer shipped (lavaplayer only loads it when it is present).
+    # -------------------------------------------------------------------------
+    build-windows:
+        needs: sources
+        runs-on: windows-latest
+        env:
+            TARGET: win-x86-64
+            CMAKE_GENERATOR: Ninja
+        defaults:
+            run:
+                shell: msys2 {0}
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Cache dist output
+              if: inputs.skip-cache != true
+              id: dist-cache
+              uses: actions/cache@v6
+              with:
+                  path: natives/dist/${{ env.TARGET }}
+                  key: natives-dist-v1-${{ env.TARGET }}-${{ hashFiles('natives/**', '.github/workflows/build-natives.yml') }}
+
+            - name: Download sources
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-sources
+
+            - name: Setup MSYS2
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: msys2/setup-msys2@v2
+              with:
+                  msystem: UCRT64
+                  update: true
+                  pacboy: gcc:p cmake:p ninja:p
+
+            - name: Setup Java
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            # Paths are passed as C:/... so both MSYS2 tools and the native compilers/cmake understand them
+            - name: Build connector
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              run: |
+                  tar -xf natives-sources.tar
+                  NATIVES_DIR="$(cygpath -m '${{ github.workspace }}')/natives"
+                  export DIST_DIR="$NATIVES_DIR/dist/$TARGET"
+                  export JAVA_HOME="$(cygpath -m "$JAVA_HOME")"
+                  BUILD_DIR="$NATIVES_DIR/build/$TARGET"
+                  mkdir -p "$DIST_DIR" "$BUILD_DIR"
+                  cd "$BUILD_DIR"
+                  cmake "$NATIVES_DIR" -DCMAKE_BUILD_TYPE=Release
+                  cmake --build . -j"$(nproc)"
+
+            # connector.dll must only depend on dlls every Windows has
+            - name: Check imported dlls
+              if: steps.dist-cache.outputs.cache-hit != 'true'
+              run: |
+                  IMPORTS=$(objdump -p natives/dist/$TARGET/connector.dll | awk '/DLL Name:/ { print tolower($3) }' | sort -u)
+                  echo "$TARGET imports: $(echo $IMPORTS)" | tee -a "$GITHUB_STEP_SUMMARY"
+                  if echo "$IMPORTS" | grep -qvE '^(kernel32|user32|advapi32|shlwapi|msvcrt|ucrtbase|api-ms-win-[a-z0-9-]+)\.dll$'; then
+                      echo "::error::connector.dll depends on a non-system dll"
+                      exit 1
+                  fi
+
+            - name: Upload artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-${{ env.TARGET }}
+                  path: natives/dist/${{ env.TARGET }}/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # Collect all native artifacts into a single upload
+    # -------------------------------------------------------------------------
+    package-natives:
+        needs: [build-linux, build-linux-musl, merge-darwin, build-windows]
+        runs-on: ubuntu-latest
+        steps:
+            - name: Download all artifacts
+              uses: actions/download-artifact@v8
+              with:
+                  path: /tmp/natives-artifacts
+                  pattern: "natives-*"
+                  merge-multiple: false
+
+            - name: Assemble natives resources
+              run: |
+                  for dir in /tmp/natives-artifacts/natives-*/; do
+                      target=$(basename "$dir" | sed 's/^natives-//')
+                      [ "$target" = "sources" ] && continue
+                      dest="/tmp/natives-resources/${target}"
+                      echo "Placing ${target} -> ${dest}"
+                      mkdir -p "$dest"
+                      cp "$dir"* "$dest/"
+                  done
+                  ls -lR /tmp/natives-resources
+
+            - name: Upload combined artifact
+              uses: actions/upload-artifact@v7
+              with:
+                  name: natives-resources
+                  path: /tmp/natives-resources/
+                  if-no-files-found: error
+
+    # -------------------------------------------------------------------------
+    # Smoke test every target: on runners of the same platform, or in containers (musl, 32 bit, emulated ARM)
+    # -------------------------------------------------------------------------
+    test-natives:
+        needs: [sources, build-linux, build-linux-musl, build-windows]
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - target: linux-x86-64
+                      runner: ubuntu-latest
+
+                    - target: linux-aarch64
+                      runner: ubuntu-24.04-arm
+
+                    # The i386 container cannot resolve hosts on GitHub's runners, so it gets a 32 bit JRE
+                    # downloaded by the host and runs without network
+                    - target: linux-x86
+                      runner: ubuntu-latest
+                      image: debian:bookworm
+                      platform: linux/386
+                      jre_arch: i686
+
+                    - target: linux-arm
+                      runner: ubuntu-latest
+                      image: debian:bookworm
+                      platform: linux/arm/v7
+                      qemu: true
+                      install: apt-get update -qq && apt-get install -y -qq openjdk-17-jre-headless > /dev/null
+
+                    - target: linux-musl-x86-64
+                      runner: ubuntu-latest
+                      image: alpine:3.21
+                      platform: linux/amd64
+                      install: apk add --no-cache openjdk17-jre-headless > /dev/null
+
+                    - target: linux-musl-aarch64
+                      runner: ubuntu-24.04-arm
+                      image: alpine:3.21
+                      platform: linux/arm64
+                      install: apk add --no-cache openjdk17-jre-headless > /dev/null
+
+                    - target: win-x86-64
+                      runner: windows-latest
+
+        name: test-natives (${{ matrix.target }})
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - name: Download natives
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-${{ matrix.target }}
+                  path: natives/${{ matrix.target }}
+
+            - name: Download smoke test
+              uses: actions/download-artifact@v8
+              with:
+                  name: smoke-test
+                  path: smoke-test
+
+            - name: Setup Java
+              if: ${{ !matrix.image }}
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Test natives
+              if: ${{ !matrix.image }}
+              shell: bash
+              run: java -cp smoke-test NativeSmokeTest natives/${{ matrix.target }}
+
+            - name: Set up QEMU
+              if: matrix.qemu
+              uses: docker/setup-qemu-action@v3
+
+            - name: Download JRE (${{ matrix.jre_arch }})
+              if: matrix.jre_arch
+              run: |
+                  URL=$(curl -fsSL --retry 3 "https://api.azul.com/metadata/v1/zulu/packages/?java_version=17&os=linux&arch=${{ matrix.jre_arch }}&archive_type=tar.gz&java_package_type=jre&javafx_bundled=false&latest=true&release_status=ga&availability_types=CA&page_size=1" | jq -r '.[0].download_url')
+                  echo "Using $URL"
+                  curl -fsSL --retry 3 "$URL" -o /tmp/jre.tar.gz
+                  mkdir -p jre
+                  tar -xzf /tmp/jre.tar.gz -C jre --strip-components=1
+
+            - name: Test natives (container)
+              if: matrix.image && !matrix.jre_arch
+              run: |
+                  docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w ${{ matrix.image }} \
+                      sh -c '${{ matrix.install }} && java -cp smoke-test NativeSmokeTest natives/${{ matrix.target }}'
+
+            - name: Test natives (container, downloaded JRE)
+              if: matrix.image && matrix.jre_arch
+              run: |
+                  docker run --rm --platform ${{ matrix.platform }} --network none -v "$PWD:/w" -w /w ${{ matrix.image }} \
+                      /w/jre/bin/java -cp smoke-test NativeSmokeTest natives/${{ matrix.target }}
+
+    # -------------------------------------------------------------------------
+    # Smoke test the universal darwin binary on Intel and Apple Silicon
+    # -------------------------------------------------------------------------
+    test-darwin:
+        needs: [sources, merge-darwin]
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - name: Intel
+                      runner: macos-26-intel
+                    - name: ARM
+                      runner: macos-26
+        name: test-natives (darwin, ${{ matrix.name }})
+        runs-on: ${{ matrix.runner }}
+        steps:
+            - name: Download natives
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-darwin
+                  path: natives/darwin
+
+            - name: Download smoke test
+              uses: actions/download-artifact@v8
+              with:
+                  name: smoke-test
+                  path: smoke-test
+
+            - name: Setup Java
+              uses: actions/setup-java@v6
+              with:
+                  distribution: zulu
+                  java-version: 11
+
+            - name: Test natives
+              run: java -cp smoke-test NativeSmokeTest natives/darwin
+
+    # -------------------------------------------------------------------------
+    # Optionally commit the tested natives, which JitPack then publishes
+    # -------------------------------------------------------------------------
+    commit-natives:
+        needs: [package-natives, test-natives, test-darwin]
+        if: github.event_name == 'workflow_dispatch' && inputs.commit
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+
+            - name: Download natives
+              uses: actions/download-artifact@v8
+              with:
+                  name: natives-resources
+                  path: /tmp/natives-resources
+
+            - name: Commit natives
+              run: |
+                  DEST=natives-publish/src/main/resources/natives
+                  rm -rf "$DEST"
+                  mkdir -p "$DEST"
+                  cp -r /tmp/natives-resources/. "$DEST/"
+                  git add -A "$DEST"
+                  if git diff --cached --quiet; then
+                      echo "Natives unchanged, nothing to commit"
+                      exit 0
+                  fi
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git commit -m "Update natives (built by ${GITHUB_WORKFLOW} #${GITHUB_RUN_NUMBER})"
+                  git push
